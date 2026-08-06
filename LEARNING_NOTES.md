@@ -195,6 +195,66 @@ Không áp dụng đại trà (quá đắt — chậm + dồn tải Keycloak + b
 3. **Introspection có chọn lọc** — chỉ cho hành động rủi ro cao (đổi mật khẩu, thanh toán), không áp cho mọi API
 4. **Rút ngắn Access Token Lifespan** riêng cho client/hệ thống nhạy cảm
 
+## 14. Session bị xoá theo `user_id`, không phải theo `sid`
+
+Query thật DB cho `testuser123` (tài khoản tự đăng ký qua nút "Register" — xác nhận tính năng hoạt động) cho thấy: đổi mật khẩu (tick "Sign out from other devices") **không "giữ lại" session của thiết bị đang thao tác** — nó xoá **sạch mọi session của `user_id` đó, kể cả thiết bị hiện tại**, sau đó cấp **session hoàn toàn mới** (sid mới) cho thiết bị vừa đổi mật khẩu, vì hoàn tất `UPDATE_PASSWORD` tự nó là 1 sự kiện xác thực mới.
+
+```
+Session cũ (sid A, 2 client) → biến mất hoàn toàn khỏi offline_user_session
+Session mới (sid B, 1 client) → tạo ~3 phút sau, đúng lúc đổi mật khẩu xong
+```
+
+Cơ chế backend tương ứng: `DELETE ... WHERE user_id = ?` (không phải lặp xoá từng `sid`) — khớp với chính lệnh Admin API dùng để force-revoke thủ công:
+```bash
+kcadm.sh delete users/<user_id>/sessions -r learning
+```
+Endpoint này nhận `user_id`, không nhận `sid` — vì 1 user có thể có nhiều session cùng lúc (nhiều thiết bị), phải tra theo `user_id` mới xoá được hết.
+
+## 15. Client Backend vs Client Frontend — ai thật sự cần tồn tại
+
+Thử xoá hẳn `snake-backend` (client audience-only) rồi lấy token mới — kết quả bất ngờ:
+
+```
+aud claim sau khi xoá snake-backend: ['snake-backend', 'account']   ← vẫn còn!
+Gọi API /scores với token đó:        200 OK                         ← vẫn chạy bình thường
+```
+
+**Lý do:** audience mapper (`included.client.audience: "snake-backend"`) chỉ lưu 1 **chuỗi text tĩnh**, không phải tham chiếu sống tới client thật — Keycloak không kiểm tra "client tên này có tồn tại không" lúc phát token. Client `snake-backend` do đó **không bắt buộc phải tồn tại** để hệ thống chạy, chỉ cần thiết cho: hiện trong Admin Console (quản lý/audit), làm target để chọn khi tạo mapper qua UI, và tránh gõ sai chính tả chuỗi `aud` về sau.
+
+**Ngược lại hoàn toàn với client Frontend** — thử 2 việc trên `snake-frontend`:
+```
+redirect_uri KHÔNG đăng ký  → 400, Keycloak chặn thẳng (chống open-redirect attack)
+redirect_uri ĐÚNG đăng ký   → 302, cho qua
+
+Tắt hẳn client (enabled=false) → trang lỗi "Client disabled" — sập toàn bộ luồng login
+```
+Client Frontend thật sự bị Keycloak **enforce ở mọi bước**: xác định app nào đang xin login, chặn redirect URI lạ, quyết định flow nào được chạy (`standardFlowEnabled`...), bắt buộc PKCE, cấp CORS đúng origin (`webOrigins`), và gắn `azp` vào token (được so khớp lại mỗi lần refresh). Xoá/tắt nó là sập hẳn — không có đường vòng.
+
+## 16. Backend verify token mà không cần bất kỳ credential nào
+
+`calculator-backend` xác nhận đang `publicClient: true`, **không giữ secret nào** (`client-secret` endpoint trả về rỗng). Vậy mà backend FastAPI vẫn verify token bình thường — vì 2 bước verify trong `auth.py` không hề đụng tới danh tính/secret của `calculator-backend`:
+
+```python
+response = httpx.get(JWKS_URL)                          # không Authorization header
+claims = jwt.decode(token, key, audience="calculator-backend", ...)  # so sánh chuỗi text
+```
+
+Điểm mấu chốt: **"cầm public key" và "có credential/danh tính" là 2 chuyện khác nhau**. Backend *có* giữ 1 bản sao public key trong RAM (JWKS cache), nhưng key đó không phải "của riêng" `calculator-backend` — nó là key ký chung của **cả realm `learning`**, ai curl đúng URL cũng lấy được y hệt, không phân biệt "ai đang hỏi". Backend hoàn toàn ẩn danh với Keycloak: chưa từng "đăng nhập" hay chứng minh mình là ai — chỉ đọc 1 tài nguyên công khai rồi tự kiểm tra toán học.
+
+## 17. Client authentication (public vs confidential) — bật ở đâu, khi nào
+
+Admin Console → **Clients → (chọn client) → Settings → "Client authentication"** (toggle On/Off):
+- **Off** = `publicClient: true` — không secret, dùng PKCE
+- **On** = `publicClient: false` — bắt buộc gửi `client_secret` khi gọi `/token`
+
+**Quy tắc bắt buộc:** SPA (`calculator-frontend`, `snake-frontend`) phải **luôn Off** — bật On sẽ buộc phải nhét `client_secret` vào code JS chạy trên trình duyệt, mà bundle JS ai cũng đọc được (đã bàn ở mục SPA/PKCE) → secret không còn bí mật, chỉ thêm rắc rối, không tăng bảo mật thật.
+
+**Chỉ bật On cho client chạy phía server** — ví dụ tạm bật cho `calculator-backend` lúc test Introspection Endpoint (endpoint đó bắt buộc bên gọi phải xác thực bằng `client_id` + `client_secret`, vì là API nhạy cảm) — xong việc tắt lại Off, xoá secret đã tạo, khôi phục nguyên trạng resource-only client.
+
+## 18. Kích thước thật của DB Keycloak
+
+Postgres phía sau Keycloak có **87 bảng**, nhưng project này chỉ thật sự "đụng" tới ~13 bảng qua các thao tác đã làm (`realm`, `client*`, `redirect_uris`, `web_origins`, `protocol_mapper*`, `user_entity`, `credential`, `offline_user_session`, `offline_client_session`...). ~18 bảng khác được **Keycloak tự bootstrap sẵn** cho mọi realm mới (default authentication flow, default role...), không phải do mình tạo. **56 bảng còn lại hoàn toàn rỗng** — thuộc các tính năng chưa dùng tới: Identity Provider liên kết (login qua Google/Facebook), Authorization Services/UMA (policy-based access control), User Federation (LDAP/AD), Organizations (multi-tenancy), SAML...
+
 ---
 
 ## Kết luận — điều quan trọng nhất rút ra được
@@ -202,3 +262,4 @@ Không áp dụng đại trà (quá đắt — chậm + dồn tải Keycloak + b
 1. **JWT ≠ stateless mặc định** — stateless là lựa chọn về cách verify (access token), không phải bản chất định dạng. Refresh token cùng là JWT nhưng verify stateful (phải tra session), nên thu hồi được.
 2. **3 tầng access/refresh/session giải quyết 3 bài toán độc lập**: hiệu năng, tiện lợi (không cần đăng nhập lại liên tục), và điểm quản lý tập trung cho revoke + SSO — bỏ tầng nào cũng mất đúng khả năng của tầng đó, không tầng nào thừa.
 3. **Không có giải pháp "đúng nhất tuyệt đối"** — mọi lựa chọn (stateless vs stateful, rotation vs không, verify local vs introspect) đều là đánh đổi tốc độ/tải hệ thống lấy khả năng kiểm soát/thu hồi tức thời. Chọn mức đánh đổi theo đúng mức rủi ro thực tế của hệ thống, không áp 1 công thức cho tất cả.
+4. **Không phải mọi "client" trong Keycloak đều được enforce như nhau** — client Frontend bị kiểm tra chặt ở mọi bước (redirect URI, flow, PKCE), còn client Backend (audience-only) thực chất chỉ là 1 cái tên/nhãn, xoá đi hệ thống vẫn chạy. Hiểu đúng vai trò từng client giúp biết chỗ nào thật sự là lớp bảo vệ, chỗ nào chỉ là quy ước tổ chức code.
